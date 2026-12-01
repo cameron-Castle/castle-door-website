@@ -867,6 +867,69 @@ export default {
         mapping.buildingCode || ""
       )}/${encodeURIComponent(mapping.doorSlug || "")}`;
 
+    // Values FastField emits for an empty field (e.g. iPad computed label -> "0").
+    const isPlaceholderValue = (value = "") =>
+      /^(|0|none|null|undefined|true|false)$/i.test(String(value || "").trim());
+
+    // Parse "Business_Status_Building_Door_UID_Company_Date_Time" when FastField
+    // has dropped empty fields. Anchors on the status token and the date token
+    // instead of fixed positions. Returns null if no status token is found, so
+    // legacy/unknown names still go through the positional parser.
+    const parseAnchoredUnderscoreName = (uParts) => {
+      const STATUS_RE = /^(pass|conditional pass|fail|flagged)$/i;
+      const DATE_RE = /^(\d{1,2}-\d{1,2}-\d{4}|\d{4}-\d{1,2}-\d{1,2})$/;
+
+      const statusIdx = uParts.findIndex((p) => STATUS_RE.test(p));
+      if (statusIdx < 0 || statusIdx > 1) return null; // business is 0 or 1 token
+
+      let dateIdx = -1;
+      for (let i = statusIdx + 1; i < uParts.length; i++) {
+        if (DATE_RE.test(uParts[i])) { dateIdx = i; break; }
+      }
+
+      const business = uParts.slice(0, statusIdx).join(" ").trim();
+      const status = uParts[statusIdx];
+      const submittedAt =
+        dateIdx >= 0 ? uParts.slice(dateIdx).join(" ").replace(/\s+/g, " ").trim() : "";
+
+      // Fields between status and date: building, door, uid, company (some may be dropped)
+      const mid = uParts
+        .slice(statusIdx + 1, dateIdx >= 0 ? dateIdx : uParts.length)
+        .map((p) => p.trim());
+
+      let building = "";
+      let doorLabel = "";
+      let uid = "";
+      let company = "";
+
+      if (mid.length >= 4) {
+        // building, door, uid, company (extra tokens are treated as part of building)
+        company = mid[mid.length - 1];
+        uid = mid[mid.length - 2];
+        doorLabel = mid[mid.length - 3];
+        building = mid.slice(0, mid.length - 3).join(" ");
+      } else if (mid.length === 3) {
+        // One field dropped. A blank UID is by far the most common case.
+        [building, doorLabel, company] = mid;
+      } else if (mid.length === 2) {
+        [building, doorLabel] = mid;
+      } else if (mid.length === 1) {
+        [doorLabel] = mid;
+      }
+
+      const clean = (v) => (isPlaceholderValue(v) ? "" : String(v || "").trim());
+
+      return {
+        business: clean(business),
+        status,
+        building: clean(building),
+        doorLabel: clean(doorLabel),
+        uid: clean(uid),
+        company: clean(company),
+        submittedAt,
+      };
+    };
+
     const buildUidCandidates = (token) => {
       const raw = String(token || "").trim();
       if (!raw) return [];
@@ -1042,8 +1105,17 @@ export default {
         submittedAt = `${datePart} ${timePart}`.trim();
       } else {
         const uParts = String(baseName || "").split("_").map((p) => p.trim());
+        const anchored = parseAnchoredUnderscoreName(uParts);
 
-        if (uParts.length >= 8) {
+        if (anchored) {
+          business = anchored.business;
+          doorStatusRaw = anchored.status;
+          building = anchored.building;
+          doorLabel = anchored.doorLabel;
+          barcodeUid = anchored.uid;
+          constructionCompany = anchored.company;
+          submittedAt = anchored.submittedAt;
+        } else if (uParts.length >= 8) {
           business = uParts[0];
           doorStatusRaw = uParts[1];
           building = uParts[2];
@@ -1115,11 +1187,7 @@ export default {
       }
 
       const normalizedUid = (barcodeUid || "").trim();
-      const normalizedUidLower = normalizedUid.toLowerCase();
-      const hasRealUid =
-        normalizedUid !== "" &&
-        normalizedUidLower !== "true" &&
-        normalizedUidLower !== "false";
+      const hasRealUid = !isPlaceholderValue(normalizedUid);
 
       const doorIdRaw =
         (hasRealUid ? normalizedUid : "") ||
@@ -1593,6 +1661,13 @@ export default {
         const uParts = baseName.split("_").map((p) => p.trim());
         if (isUploadDebug) console.log("Underscore-split parts:", uParts);
 
+        // FastField DROPS empty mask values (and their separator), so a blank
+        // field shifts every later field left. The iPad app also omits the
+        // date/time pickers and emits "0" for an empty computed UID. Instead of
+        // trusting positions, anchor on the status token (and the date token).
+        const anchored = parseAnchoredUnderscoreName(uParts);
+        if (isUploadDebug) console.log("[upload-debug:anchored-parse]", anchored);
+
         // Single underscore mask (no UID toggle):
         //
         //    0: business
@@ -1606,7 +1681,15 @@ export default {
         //
         // Building-missing and legacy patterns are kept for backward compatibility.
 
-        if (uParts.length >= 8) {
+        if (anchored) {
+          business = anchored.business;
+          doorStatusRaw = anchored.status;
+          building = anchored.building;
+          doorLabel = anchored.doorLabel;
+          barcodeUid = anchored.uid;
+          constructionCompany = anchored.company;
+          submittedAt = anchored.submittedAt;
+        } else if (uParts.length >= 8) {
           // Main pattern (building present)
           business = uParts[0];
           doorStatusRaw = uParts[1];
@@ -1716,12 +1799,8 @@ export default {
       // ==================================================================
       // 1) Decide if we have a real UID (not blank, not "true"/"false")
       const normalizedUid = (barcodeUid || "").trim();
-      const normalizedUidLower = normalizedUid.toLowerCase();
 
-      const hasRealUid =
-        normalizedUid !== "" &&
-        normalizedUidLower !== "true" &&
-        normalizedUidLower !== "false";
+      const hasRealUid = !isPlaceholderValue(normalizedUid);
 
       // 2) Door ID used for folder name + report routing
       // Prefer real UID; otherwise fall back to business/building/doorLabel;
